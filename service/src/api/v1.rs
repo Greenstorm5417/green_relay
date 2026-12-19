@@ -133,6 +133,7 @@ pub(crate) fn protected_routes() -> OpenApiRouter<ApiState> {
         .routes(routes!(inbound_handler))
         .routes(routes!(outbound_status_handler))
         .routes(routes!(events_handler))
+        .merge(super::voice::routes())
 }
 
 /// Unauthenticated operational routes.

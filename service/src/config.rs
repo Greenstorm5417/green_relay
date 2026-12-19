@@ -54,6 +54,9 @@ pub const KEY_SEND_RETRY_DELAY_SECS: &str = "SEND_RETRY_DELAY_SECS";
 /// session cookie carries the `Secure` attribute (enable behind HTTPS).
 pub const KEY_ADMIN_COOKIE_SECURE: &str = "ADMIN_COOKIE_SECURE";
 
+/// Serial device dedicated to SIM7600 USB audio.
+pub const KEY_VOICE_AUDIO_PORT: &str = "VOICE_AUDIO_PORT";
+
 /// The environment variable specifying the path to the configuration file.
 pub const KEY_CONFIG_FILE: &str = "SMS_CONFIG_FILE";
 
@@ -79,6 +82,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     KEY_SEND_MAX_ATTEMPTS,
     KEY_SEND_RETRY_DELAY_SECS,
     KEY_ADMIN_COOKIE_SECURE,
+    KEY_VOICE_AUDIO_PORT,
 ];
 
 /// Represents the log verbosity level.
@@ -179,6 +183,8 @@ pub struct Config {
 
     /// Whether the admin session cookie is marked `Secure` (HTTPS-only).
     pub admin_cookie_secure: bool,
+    /// Optional USB PCM serial port (not the AT command port).
+    pub voice_audio_port: Option<String>,
 }
 
 pub use crate::error::ConfigError;
@@ -347,6 +353,14 @@ impl Config {
         }
 
         let admin_cookie_secure = parse_bool_or_default(map, KEY_ADMIN_COOKIE_SECURE, false)?;
+        let voice_audio_port = optional_string(map, KEY_VOICE_AUDIO_PORT);
+        if voice_audio_port.as_deref() == Some(serial_port.as_str()) {
+            return Err(out_of_range(
+                map,
+                KEY_VOICE_AUDIO_PORT,
+                "must differ from the AT command port",
+            ));
+        }
 
         Ok(Config {
             listen_addr,
@@ -366,6 +380,7 @@ impl Config {
             send_max_attempts,
             send_retry_delay_secs,
             admin_cookie_secure,
+            voice_audio_port,
         })
     }
 }
@@ -671,6 +686,19 @@ mod tests {
         assert_eq!(config.send_max_attempts, 3);
         assert_eq!(config.send_retry_delay_secs, 5);
         assert!(!config.admin_cookie_secure);
+        assert_eq!(config.voice_audio_port, None);
+    }
+
+    #[test]
+    fn voice_only_requires_a_separate_audio_port() {
+        let mut map = minimal_valid_map();
+        map.insert(KEY_VOICE_AUDIO_PORT.into(), "/dev/ttyUSB4".into());
+        let config = Config::from_map(&map).expect("an audio port enables voice");
+        assert_eq!(config.voice_audio_port.as_deref(), Some("/dev/ttyUSB4"));
+
+        map.insert(KEY_VOICE_AUDIO_PORT.into(), "/dev/ttyUSB2".into());
+        let error = Config::from_map(&map).expect_err("voice must use a separate port");
+        assert_eq!(error.key(), Some(KEY_VOICE_AUDIO_PORT));
     }
 
     #[test]

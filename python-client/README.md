@@ -168,3 +168,24 @@ To cut a release:
 The workflow verifies the tag matches the `pyproject.toml` version, re-runs the
 lint/format/test checks, builds, and publishes. It can also be run manually via
 the Actions tab (`workflow_dispatch`).
+
+## Voice
+
+Green Relay 2.1 or later can bridge a live phone call. Use the same API key
+as for SMS. For a microphone/speaker call, install
+`sounddevice` (and PortAudio if your system does not already have it), use
+headphones to prevent feedback, and run:
+
+```sh
+export GREEN_RELAY_URL=https://sms.example.com
+# Supply GREEN_RELAY_API_KEY from your password manager or shell environment.
+python examples/voice_call.py +14155550100
+python examples/voice_call.py --answer  # run while the modem is ringing
+```
+
+In your own code, use `with client.voice.dial(number) as call:` or
+`with client.voice.answer() as call:`. Read with `call.receive_audio()` in
+one thread and write with `call.send_audio(frame)` in another. The API
+exchanges 320-byte frames of 8 kHz signed 16-bit little-endian mono PCM, one
+every 20 ms. Receive returns `None` when the call ends. Exiting the context
+hangs up. See the [voice protocol](../docs/voice.md) for more details.

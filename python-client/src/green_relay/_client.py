@@ -9,6 +9,7 @@ import requests
 
 from .errors import APIError
 from .resources import EventsResource, HealthResource, MessagesResource
+from .voice import VoiceResource
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +28,7 @@ class GreenRelay:
         print(resp.id, resp.status)
 
     Endpoints are grouped into resource namespaces:
-    ``messages``, ``health``, and ``events``.
+    ``messages``, ``health``, ``events``, and ``voice``.
     """
 
     def __init__(
@@ -50,13 +51,14 @@ class GreenRelay:
             {
                 "x-api-key": api_key,
                 "Accept": "application/json",
-                "User-Agent": "green-relay-python/0.1.0",
+                "User-Agent": "green-relay-python/0.2.1",
             }
         )
 
         self.messages = MessagesResource(self)
         self.health = HealthResource(self)
         self.events = EventsResource(self)
+        self.voice = VoiceResource(self)
 
     def _request(
         self,

@@ -138,6 +138,7 @@ fn test_config() -> Config {
         send_max_attempts: 3,
         send_retry_delay_secs: 1,
         admin_cookie_secure: false,
+        voice_audio_port: None,
     }
 }
 

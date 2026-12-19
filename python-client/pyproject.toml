@@ -1,11 +1,12 @@
 [project]
 name = "green-relay"
-version = "0.1.0"
-description = "Python client for the Green Relay SMS microservice API"
+version = "0.2.1"
+description = "Python client for the Green Relay SMS and voice API"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
     "requests>=2.31",
+    "websocket-client>=1.8,<2",
 ]
 
 [build-system]

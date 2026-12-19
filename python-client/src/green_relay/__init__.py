@@ -1,4 +1,4 @@
-"""Green Relay SMS microservice Python client."""
+"""Green Relay SMS and voice Python client."""
 
 from __future__ import annotations
 
@@ -19,12 +19,13 @@ from .models import (
     SyncSendResponse,
 )
 from .resources import EventListener
+from .voice import VoiceCall, VoiceError
 
 # Library logging convention: attach a no-op handler so importing the
 # client never emits warnings; applications configure logging themselves.
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
-__version__ = "0.1.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "GreenRelay",
@@ -40,4 +41,6 @@ __all__ = [
     "MessageStatusEvent",
     "InboundSmsEvent",
     "APIError",
+    "VoiceCall",
+    "VoiceError",
 ]

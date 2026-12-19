@@ -67,3 +67,6 @@ DATABASE_PATH: "./sms.db"
 # Leave false for plain-HTTP deployments (e.g. a LAN Raspberry Pi); enable when
 # the admin portal is served behind HTTPS/TLS.
 #ADMIN_COOKIE_SECURE: false
+
+# Set the separate USB audio port to enable voice for existing API keys.
+# VOICE_AUDIO_PORT: "/dev/ttyUSB4"

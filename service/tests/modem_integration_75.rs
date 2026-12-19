@@ -170,6 +170,7 @@ fn test_config(service_center: Option<&str>) -> Config {
         send_max_attempts: 3,
         send_retry_delay_secs: 0,
         admin_cookie_secure: false,
+        voice_audio_port: None,
     }
 }
 

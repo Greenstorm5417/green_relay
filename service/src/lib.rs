@@ -78,13 +78,20 @@ fn build_router(
     // invalidates the entry the auth path reads.
     let key_cache = keycache::ApiKeyCache::new();
 
-    let api_state = api::ApiState::new(db.clone(), modem.clone())
+    let mut api_state = api::ApiState::new(db.clone(), modem.clone())
         .with_rate_config(
             config.default_rate_limit,
             Duration::from_secs(config.rate_window_secs),
         )
         .with_events(events)
         .with_key_cache(key_cache.clone());
+    if let Some(port) = &config.voice_audio_port {
+        api_state.voice = Some(api::voice::Voice::new(
+            modem.clone(),
+            port.clone(),
+            config.serial_port.clone(),
+        ));
+    }
 
     let modem_provider: Arc<dyn admin::ModemStatusProvider> =
         Arc::new(ModemHandleStatusProvider(modem));

@@ -43,6 +43,7 @@ use crate::ratelimit::{RateDecision, RateLimiter, effective_limit};
 
 /// Version 1 of the public REST API.
 pub mod v1;
+pub(crate) mod voice;
 
 /// Default rate limit value.
 pub const DEFAULT_RATE_LIMIT: u32 = 100;
@@ -104,6 +105,7 @@ pub struct ApiState {
     pub db: Db,
     /// Type-erased modem port instance.
     pub(crate) modem: SharedModem,
+    pub(crate) voice: Option<voice::Voice>,
     /// Retry after header default value.
     pub retry_after_secs: u64,
     /// Authentication failure tracker.
@@ -130,6 +132,7 @@ impl ApiState {
         ApiState {
             db,
             modem: Arc::new(modem),
+            voice: None,
             retry_after_secs: DEFAULT_RETRY_AFTER_SECS,
             auth_failures: Arc::new(Mutex::new(FailureTracker::new())),
             rate_limiter: RateLimiter::new(),
@@ -621,6 +624,7 @@ mod tests {
             "/api/v1/messages/inbound",
             "/api/v1/messages/{id}",
             "/api/v1/events",
+            "/api/v1/voice",
             "/health",
             "/status",
         ] {

@@ -146,3 +146,10 @@ the full test suite. A supply-chain gate (`cargo deny check` — advisories,
 yanked crates, licenses, and sources) and a coverage report
 (`cargo llvm-cov`, uploaded as an artifact) run alongside. See
 `.github/workflows/`.
+
+## Live telephone audio
+
+Green Relay can place or answer one cellular call at a time using the SIM7600's
+USB PCM interface. It uses the existing HTTPS listener for an authenticated
+WebSocket at `/api/v1/voice`; it does not need an additional public port.
+See [Voice API](docs/voice.md) for configuration, streaming, and client usage.

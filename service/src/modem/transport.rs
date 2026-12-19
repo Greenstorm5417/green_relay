@@ -201,7 +201,12 @@ pub async fn exchange<T: SerialTransport>(
     bytes.push(b'\r');
     t.write_bytes(&bytes).await?;
     let exchange = collect_until_terminator(t, command, timeout).await?;
-    tracing::debug!(command = %exchange.command, result = %exchange.result, "at_exchange");
+    let command = if exchange.command.starts_with("ATD") {
+        "ATD [redacted]"
+    } else {
+        &exchange.command
+    };
+    tracing::debug!(command, result = %exchange.result, "at_exchange");
     Ok(exchange)
 }
 
