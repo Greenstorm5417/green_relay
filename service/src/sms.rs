@@ -1,3 +1,5 @@
+pub(crate) mod pdu;
+
 pub const MAX_BODY_CHARS: usize = 1530;
 
 const E164_MIN_DIGITS: usize = 7;

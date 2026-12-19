@@ -4,7 +4,8 @@
 //! plumbing live in the parent [`crate::modem`] module.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -15,13 +16,16 @@ use crate::db::Db;
 use crate::events::{EventBus, InboundSmsEvent, ServiceEvent};
 use crate::health::ModemStatusSnapshot;
 use crate::models::MessageStatus;
-use crate::sms::{Segment, SmsEncoding, message_encoding, segment_message};
+use crate::sms::pdu::{DeliverPdu, SubmitPdu};
+use crate::sms::{
+    SmsEncoding, build_cmgs_body, build_cmgs_header, message_encoding, segment_message,
+};
 
 use super::protocol::{
-    AtResult, ParsedInbound, parse_cmgr, parse_cmti_index, parse_cops_operator, parse_cpin,
-    parse_creg_registered, parse_csq_percent, parse_send_outcome,
+    AtResult, parse_cmti_index, parse_cops_operator, parse_cpin, parse_creg_registered,
+    parse_csq_percent, parse_send_outcome,
 };
-use super::transport::{SerialTransport, exchange, send_sms_part};
+use super::transport::{SerialTransport, exchange, submit_sms};
 use super::{ModemRequest, SendResult};
 
 const SEND_RESULT_TIMEOUT_SECS: u64 = 30;
@@ -30,6 +34,9 @@ const SEND_PROMPT_TIMEOUT_SECS: u64 = 8;
 const CMGR_READ_TIMEOUT_SECS: u64 = 10;
 const URC_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+static NEXT_CONCAT_REFERENCE: LazyLock<AtomicU8> =
+    LazyLock::new(|| AtomicU8::new(Utc::now().timestamp_subsec_nanos() as u8));
 
 pub(crate) async fn audit(db: &Db, event_type: &str, key_identifier: Option<&str>, detail: &str) {
     if let Err(e) = db
@@ -43,7 +50,40 @@ pub(crate) async fn audit(db: &Db, event_type: &str, key_identifier: Option<&str
 fn scan_cmti(lines: &[String], pending: &mut VecDeque<u32>) {
     for line in lines {
         if let Some(index) = parse_cmti_index(line) {
-            pending.push_back(index);
+            enqueue_index(pending, index);
+        }
+    }
+}
+
+fn enqueue_index(pending: &mut VecDeque<u32>, index: u32) {
+    if !pending.contains(&index) {
+        pending.push_back(index);
+    }
+}
+
+async fn set_pdu_mode<T: SerialTransport>(
+    t: &mut T,
+    pdu_mode: bool,
+    timeout: Duration,
+) -> std::io::Result<Vec<String>> {
+    let command = if pdu_mode { "AT+CMGF=0" } else { "AT+CMGF=1" };
+    let response = exchange(t, command, timeout).await?;
+    if response.result.is_ok() {
+        Ok(response.lines)
+    } else {
+        Err(std::io::Error::other(format!(
+            "{command}: {}",
+            response.result
+        )))
+    }
+}
+
+async fn restore_text_mode<T: SerialTransport>(t: &mut T, timeout: Duration) -> Vec<String> {
+    match set_pdu_mode(t, false, timeout).await {
+        Ok(lines) => lines,
+        Err(error) => {
+            tracing::warn!(%error, "could not restore SMS text mode");
+            Vec::new()
         }
     }
 }
@@ -130,21 +170,10 @@ async fn handle_inbound_inner<T: SerialTransport>(
     pending: &mut VecDeque<u32>,
     events: Option<&EventBus>,
 ) -> std::io::Result<()> {
-    let read_timeout = Duration::from_secs(CMGR_READ_TIMEOUT_SECS);
-    let mut parsed: Option<ParsedInbound> = None;
-
-    for attempt in 1..=3u32 {
-        let exchange = exchange(t, &format!("AT+CMGR={index}"), read_timeout).await?;
-        scan_cmti(&exchange.lines, pending);
-        if exchange.result.is_ok() {
-            let response = exchange.lines.join("\n");
-            if let Some(message) = parse_cmgr(&response) {
-                parsed = Some(message);
-                break;
-            }
-        }
-        tracing::warn!(index, attempt, result = %exchange.result, "AT+CMGR read failed or malformed");
-    }
+    scan_cmti(&set_pdu_mode(t, true, timeout).await?, pending);
+    let parsed = read_inbound_pdu(t, index, pending).await;
+    scan_cmti(&restore_text_mode(t, timeout).await, pending);
+    let parsed = parsed?;
 
     let Some(message) = parsed else {
         audit(
@@ -157,18 +186,26 @@ async fn handle_inbound_inner<T: SerialTransport>(
         return Ok(());
     };
 
-    match db
-        .create_inbound_message(&message.sender, &message.body, Utc::now())
-        .await
-    {
+    let received_at = Utc::now();
+    let result = if let Some(part) = message.concatenation {
+        db.accept_inbound_part(&message, part, received_at).await
+    } else {
+        let body = message.alphabet.decode(&message.data);
+        db.create_inbound_message(&message.sender, &body, received_at)
+            .await
+            .map(Some)
+    };
+    match result {
         Ok(record) => {
-            tracing::info!(id = record.id, "inbound message persisted");
-            if let Some(events) = events {
-                events.publish(ServiceEvent::InboundSms(InboundSmsEvent {
-                    id: record.id,
-                    from: message.sender.clone(),
-                    body: message.body.clone(),
-                }));
+            if let Some(record) = record {
+                tracing::info!(id = record.id, "inbound message persisted");
+                if let Some(events) = events {
+                    events.publish(ServiceEvent::InboundSms(InboundSmsEvent {
+                        id: record.id,
+                        from: record.from_number,
+                        body: record.body,
+                    }));
+                }
             }
             let delete = exchange(t, &format!("AT+CMGD={index}"), timeout).await?;
             scan_cmti(&delete.lines, pending);
@@ -195,13 +232,31 @@ async fn handle_inbound_inner<T: SerialTransport>(
     Ok(())
 }
 
+async fn read_inbound_pdu<T: SerialTransport>(
+    t: &mut T,
+    index: u32,
+    pending: &mut VecDeque<u32>,
+) -> std::io::Result<Option<DeliverPdu>> {
+    let read_timeout = Duration::from_secs(CMGR_READ_TIMEOUT_SECS);
+    for attempt in 1..=3u32 {
+        let response = exchange(t, &format!("AT+CMGR={index}"), read_timeout).await?;
+        scan_cmti(&response.lines, pending);
+        if response.result.is_ok()
+            && let Some(message) = DeliverPdu::from_cmgr(&response.lines)
+        {
+            return Ok(Some(message));
+        }
+        tracing::warn!(index, attempt, result = %response.result, "AT+CMGR read failed or malformed");
+    }
+    Ok(None)
+}
+
 async fn send_part_with_retries<T: SerialTransport>(
     t: &mut T,
     cfg: &Config,
     db: &Db,
-    to: &str,
-    part: &str,
-    encoding: SmsEncoding,
+    command: &[u8],
+    payload: &[u8],
 ) -> std::io::Result<SendResult> {
     let max_attempts = cfg.send_max_attempts.max(1);
     let retry_delay = Duration::from_secs(cfg.send_retry_delay_secs);
@@ -213,7 +268,7 @@ async fn send_part_with_retries<T: SerialTransport>(
         // The two-phase exchange tracks the modem's text-entry state and always
         // reverts to command mode on a prompt/result timeout, so a failed send
         // never leaves the modem wedged at the `>` prompt for the next command.
-        let exchange = send_sms_part(t, to, part, encoding, prompt_timeout, result_timeout).await?;
+        let exchange = submit_sms(t, command, payload, prompt_timeout, result_timeout).await?;
         tracing::debug!(command = "AT+CMGS", result = %exchange.result, attempt, "at_exchange");
 
         let line_refs: Vec<&str> = exchange.lines.iter().map(String::as_str).collect();
@@ -300,6 +355,28 @@ pub async fn handle_send<T: SerialTransport>(
         }
     };
 
+    if segments.len() > 1 {
+        let total = u8::try_from(segments.len()).map_err(std::io::Error::other)?;
+        let reference = NEXT_CONCAT_REFERENCE.fetch_add(1, Ordering::Relaxed);
+        let pdus: Option<Vec<_>> = segments
+            .iter()
+            .map(|part| SubmitPdu::multipart(to, part, encoding, reference, total))
+            .collect();
+        let Some(pdus) = pdus else {
+            return Ok(SendResult {
+                status: MessageStatus::Failed,
+                reference: None,
+                error_code: None,
+                error: Some("could not encode multipart SMS".to_string()),
+            });
+        };
+        set_pdu_mode(t, true, timeout).await?;
+        let result = send_multipart(t, cfg, db, &pdus).await;
+        // A mode reset error cannot undo a submission the modem acknowledged.
+        restore_text_mode(t, timeout).await;
+        return result;
+    }
+
     let cmgf = exchange(t, "AT+CMGF=1", timeout).await?;
     if !cmgf.result.is_ok() {
         tracing::warn!(result = %cmgf.result, "AT+CMGF=1 before send returned non-OK");
@@ -314,7 +391,9 @@ pub async fn handle_send<T: SerialTransport>(
         set_charset(t, "UCS2", "17,167,0,8", timeout).await?;
     }
 
-    let outcome = send_all_segments(t, cfg, db, to, &segments, encoding).await;
+    let command = build_cmgs_header(to, encoding);
+    let payload = build_cmgs_body(body, encoding);
+    let outcome = send_part_with_retries(t, cfg, db, &command, &payload).await;
 
     if encoding == SmsEncoding::Ucs2 {
         // Best-effort restore; a disconnect here is healed by re-initialization
@@ -346,19 +425,16 @@ async fn set_charset<T: SerialTransport>(
 }
 
 /// Sends every segment of a message in order, stopping at the first part that
-/// does not reach [`MessageStatus::Sent`]. Kept separate from [`handle_send`] so
-/// the UCS2 charset is always restored after this returns, on every path.
-async fn send_all_segments<T: SerialTransport>(
+/// does not reach [`MessageStatus::Sent`].
+async fn send_multipart<T: SerialTransport>(
     t: &mut T,
     cfg: &Config,
     db: &Db,
-    to: &str,
-    segments: &[Segment],
-    encoding: SmsEncoding,
+    pdus: &[SubmitPdu],
 ) -> std::io::Result<SendResult> {
     let mut last_reference = None;
-    for segment in segments {
-        let result = send_part_with_retries(t, cfg, db, to, &segment.text, encoding).await?;
+    for pdu in pdus {
+        let result = send_part_with_retries(t, cfg, db, &pdu.command, &pdu.payload).await?;
         match result.status {
             MessageStatus::Sent => last_reference = result.reference,
             _ => return Ok(result),
@@ -435,7 +511,14 @@ pub(crate) async fn run_session_inner<T: SerialTransport>(
     let mut last_refresh: Option<Instant> = None;
 
     loop {
-        while let Some(index) = pending.pop_front() {
+        loop {
+            for index in t.take_sms_notifications() {
+                enqueue_index(&mut pending, index);
+            }
+            let Some(index) = pending.pop_front() else {
+                break;
+            };
+
             if handle_inbound_inner(t, db, index, timeout, &mut pending, events)
                 .await
                 .is_err()
@@ -470,7 +553,7 @@ pub(crate) async fn run_session_inner<T: SerialTransport>(
                 match line {
                     Ok(Some(line)) => {
                         if let Some(index) = parse_cmti_index(&line) {
-                            pending.push_back(index);
+                            enqueue_index(&mut pending, index);
                         }
                     }
                     Ok(None) => {}

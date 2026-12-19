@@ -346,9 +346,125 @@ async fn unicode_body_sends_as_ucs2_and_restores_charset() {
     );
 }
 
-/// A detected new-message URC drives the read/persist/delete pipeline in the
-/// correct order: `+CMTI` index -> `AT+CMGR` read -> persist -> `AT+CMGD`
-/// delete (Req 2.1, 2.3, 2.5).
+fn push_inbound_pdu(modem: &mut MockModem, length: usize, pdu: &str) {
+    modem.push_line("OK"); // AT+CMGF=0
+    modem.push_line(&format!("+CMGR: 0,,{length}"));
+    modem.push_line(pdu);
+    modem.push_line("OK"); // AT+CMGR
+    modem.push_line("OK"); // AT+CMGF=1
+}
+
+#[tokio::test]
+async fn sends_1000_characters_with_one_concatenation_reference() {
+    let file = TempDbFile::new();
+    let db = fresh_db(&file).await;
+    let cfg = test_config(None);
+    let status = ready_status();
+    let mut modem = MockModem::new();
+    modem.push_line("OK"); // AT+CMGF=0
+    for _ in 0..7 {
+        modem.push_line(">");
+        modem.push_line("+CMGS: 42");
+        modem.push_line("OK");
+    }
+    modem.push_line("OK"); // restore text mode
+
+    let body = "a".repeat(1_000);
+    let result = handle_send(&mut modem, &cfg, &db, &status, "+14155550123", &body)
+        .await
+        .unwrap();
+    assert_eq!(result.status, MessageStatus::Sent);
+    assert_eq!(result.reference.as_deref(), Some("42"));
+
+    let commands = modem.commands();
+    assert_eq!(commands.first().unwrap(), "AT+CMGF=0");
+    assert_eq!(commands.last().unwrap(), "AT+CMGF=1");
+    let parts = &commands[1..commands.len() - 1];
+    assert_eq!(parts.len(), 14);
+    let reference = &parts[1][36..38];
+    for (index, pair) in parts.as_chunks::<2>().0.iter().enumerate() {
+        let count = if index == 6 { 82 } else { 153 };
+        let data_bytes = ((7 + count) * 7usize).div_ceil(8);
+        assert_eq!(pair[0], format!("AT+CMGS={}", 14 + data_bytes));
+        let payload = pair[1].strip_suffix('\x1a').unwrap();
+        let user_len = 7 + count;
+        let seq = index + 1;
+        assert!(payload.starts_with(&format!(
+            "0051000B914151550521F30000A7{user_len:02X}050003{reference}07{seq:02X}"
+        )));
+        // Seven 'a' septets pack into this repeating pattern once aligned.
+        let first_data = &payload[42..56];
+        assert_eq!(first_data, "C2E170381C0E87");
+        assert_eq!(payload.len(), (15 + data_bytes) * 2);
+    }
+}
+
+#[tokio::test]
+async fn inbound_parts_survive_database_reopen_and_make_one_inbox_entry() {
+    let file = TempDbFile::new();
+    let db = fresh_db(&file).await;
+    let mut modem = MockModem::new();
+    let mut pending = VecDeque::new();
+    let second = "00400B914151550521F30008421020304050000F060804123402020070006100720074";
+    let first = "00400B914151550521F30008421020304050001906080412340201D83DDCF10020006600690072007300740020";
+
+    push_inbound_pdu(&mut modem, 34, second);
+    modem.push_line("OK"); // AT+CMGD
+    handle_inbound(&mut modem, &db, 4, AT_TIMEOUT, &mut pending)
+        .await
+        .unwrap();
+    assert!(db.list_inbound_messages(100, 0).await.unwrap().is_empty());
+    db.pool().close().await;
+    let db = Db::initialize(file.path_str()).await.unwrap();
+
+    push_inbound_pdu(&mut modem, 44, first);
+    modem.push_line("ERROR"); // AT+CMGD fails after committing the assembled SMS
+    handle_inbound(&mut modem, &db, 5, AT_TIMEOUT, &mut pending)
+        .await
+        .unwrap();
+
+    push_inbound_pdu(&mut modem, 44, first);
+    modem.push_line("OK");
+    handle_inbound(&mut modem, &db, 5, AT_TIMEOUT, &mut pending)
+        .await
+        .unwrap();
+
+    let inbox = db.list_inbound_messages(100, 0).await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].from_number, "+14155550123");
+    assert_eq!(inbox[0].body, "📱 first part");
+}
+
+#[tokio::test]
+async fn inbound_gsm7_parts_skip_the_header_and_fill_bit() {
+    let file = TempDbFile::new();
+    let db = fresh_db(&file).await;
+    let mut modem = MockModem::new();
+    let mut pending = VecDeque::new();
+    let parts = [
+        (
+            31,
+            "00400B914151550521F30000421020304050000D050003420201CC69F99C0E02",
+        ),
+        (
+            29,
+            "00400B914151550521F30000421020304050000B050003420202E061391D",
+        ),
+    ];
+    for (index, (length, pdu)) in (1..).zip(parts) {
+        push_inbound_pdu(&mut modem, length, pdu);
+        modem.push_line("OK");
+        handle_inbound(&mut modem, &db, index, AT_TIMEOUT, &mut pending)
+            .await
+            .unwrap();
+    }
+
+    let inbox = db.list_inbound_messages(100, 0).await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].body, "first part");
+}
+
+/// A new-message URC drives the read, persist, and delete sequence.
 #[tokio::test]
 async fn inbound_urc_reads_persists_then_deletes_in_order() {
     let file = TempDbFile::new();
@@ -360,9 +476,11 @@ async fn inbound_urc_reads_persists_then_deletes_in_order() {
 
     let mut modem = MockModem::new();
     // AT+CMGR=4 response: header, body, terminator.
-    modem.push_line("+CMGR: \"REC UNREAD\",\"+14155550123\",,\"24/01/02,03:04:05+00\"");
-    modem.push_line("Hello from the network");
-    modem.push_line("OK");
+    push_inbound_pdu(
+        &mut modem,
+        39,
+        "00000B914151550521F300004210203040500016C8329BFD0699E5EF36888E2E83DC65FAFD2D5F03",
+    );
     // AT+CMGD=4 acknowledged.
     modem.push_line("OK");
 
@@ -400,9 +518,11 @@ async fn inbound_read_failure_retries_three_times_then_audits() {
     let db = fresh_db(&file).await;
 
     let mut modem = MockModem::new();
+    modem.push_line("OK"); // AT+CMGF=0
     for _ in 0..3 {
         modem.push_line("ERROR"); // each AT+CMGR attempt fails
     }
+    modem.push_line("OK"); // AT+CMGF=1
 
     let mut pending = VecDeque::new();
     handle_inbound(&mut modem, &db, 9, AT_TIMEOUT, &mut pending)
@@ -436,9 +556,11 @@ async fn inbound_delete_failure_is_audited_and_message_retained() {
     let db = fresh_db(&file).await;
 
     let mut modem = MockModem::new();
-    modem.push_line("+CMGR: \"REC UNREAD\",\"+14155550999\",,\"24/01/02,03:04:05+00\"");
-    modem.push_line("body text");
-    modem.push_line("OK"); // AT+CMGR terminator
+    push_inbound_pdu(
+        &mut modem,
+        27,
+        "00000B914151550599F900004210203040500009E237390FA297F174",
+    );
     modem.push_line("ERROR"); // AT+CMGD fails
 
     let mut pending = VecDeque::new();
@@ -472,9 +594,11 @@ async fn inbound_persist_failure_skips_delete_and_audits() {
         .expect("drop inbound_messages to induce a persist failure");
 
     let mut modem = MockModem::new();
-    modem.push_line("+CMGR: \"REC UNREAD\",\"+14155550000\",,\"24/01/02,03:04:05+00\"");
-    modem.push_line("undeliverable");
-    modem.push_line("OK"); // AT+CMGR terminator
+    push_inbound_pdu(
+        &mut modem,
+        31,
+        "00000B914151550500F00000421020304050000D7537B9CC4EDBCBF2B0985D06",
+    );
     // No AT+CMGD response is scripted: the delete must be skipped entirely.
 
     let mut pending = VecDeque::new();

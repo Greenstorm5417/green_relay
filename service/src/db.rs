@@ -7,6 +7,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Acquire, Row, SqlitePool};
 
 use crate::models::{InboundMessage, MessageStatus, OutboundMessage};
+use crate::sms::pdu::{Concatenation, DeliverPdu};
 
 struct Migration {
     version: i64,
@@ -17,6 +18,8 @@ const SCHEMA_V1: &str = include_str!("sql/schema_v1.sql");
 
 const SCHEMA_V2: &str = include_str!("sql/schema_v2.sql");
 
+const SCHEMA_V3: &str = include_str!("sql/schema_v3.sql");
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -25,6 +28,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         sql: SCHEMA_V2,
+    },
+    Migration {
+        version: 3,
+        sql: SCHEMA_V3,
     },
 ];
 
@@ -66,6 +73,29 @@ pub struct OutboundActivityRow {
 pub struct InboundActivityRow {
     pub received_at: DateTime<Utc>,
     pub from_number: String,
+}
+
+async fn insert_inbound_message<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    from_number: &str,
+    body: &str,
+    received_at: DateTime<Utc>,
+) -> Result<InboundMessage, DbError> {
+    let result = sqlx::query(
+        "INSERT INTO inbound_messages (from_number, body, received_at) VALUES (?, ?, ?)",
+    )
+    .bind(from_number)
+    .bind(body)
+    .bind(received_at.to_rfc3339())
+    .execute(db)
+    .await?;
+
+    Ok(InboundMessage {
+        id: result.last_insert_rowid(),
+        from_number: from_number.to_owned(),
+        body: body.to_owned(),
+        received_at,
+    })
 }
 
 impl Db {
@@ -542,23 +572,114 @@ impl Db {
     ) -> Result<InboundMessage, DbError> {
         self.ensure_ready()?;
 
-        let received_text = received_at.to_rfc3339();
+        insert_inbound_message(self.pool(), from_number, body, received_at).await
+    }
 
-        let result = sqlx::query(
-            "INSERT INTO inbound_messages (from_number, body, received_at) VALUES (?, ?, ?)",
+    /// Stages an incoming SMS part before deleting it from the modem. The final
+    /// part and completed inbox entry are committed together.
+    pub(crate) async fn accept_inbound_part(
+        &self,
+        pdu: &DeliverPdu,
+        part: Concatenation,
+        received_at: DateTime<Utc>,
+    ) -> Result<Option<InboundMessage>, DbError> {
+        self.ensure_ready()?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let cutoff = received_at.timestamp().saturating_sub(3 * 24 * 60 * 60);
+        sqlx::query("DELETE FROM inbound_sms_assemblies WHERE created_at < ?")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
+
+        // The SMSC timestamp and contents identify a replay of the same part
+        // after an AT+CMGD failure, including after its assembly completed.
+        let duplicate: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM inbound_sms_assemblies a
+             JOIN inbound_sms_parts p ON a.id = p.assembly_id
+             WHERE a.sender = ? AND a.address_type = ? AND a.reference = ?
+               AND a.total = ? AND a.dcs = ? AND p.sequence = ?
+               AND p.service_center_timestamp = ? AND p.data = ?)",
         )
-        .bind(from_number)
-        .bind(body)
-        .bind(&received_text)
-        .execute(self.pool())
+        .bind(&pdu.sender)
+        .bind(pdu.address_type)
+        .bind(i64::from(part.reference))
+        .bind(part.total)
+        .bind(pdu.dcs)
+        .bind(part.sequence)
+        .bind(pdu.timestamp.as_slice())
+        .bind(&pdu.data)
+        .fetch_one(&mut *tx)
+        .await?;
+        if duplicate {
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        let existing_id: Option<i64> = sqlx::query_scalar(
+            "SELECT a.id FROM inbound_sms_assemblies a
+             WHERE a.sender = ? AND a.address_type = ? AND a.reference = ?
+               AND a.total = ? AND a.dcs = ? AND a.complete = 0
+               AND NOT EXISTS(SELECT 1 FROM inbound_sms_parts p
+                              WHERE p.assembly_id = a.id AND p.sequence = ?)
+             ORDER BY a.created_at, a.id LIMIT 1",
+        )
+        .bind(&pdu.sender)
+        .bind(pdu.address_type)
+        .bind(i64::from(part.reference))
+        .bind(part.total)
+        .bind(pdu.dcs)
+        .bind(part.sequence)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let id = if let Some(id) = existing_id {
+            id
+        } else {
+            sqlx::query(
+                "INSERT INTO inbound_sms_assemblies
+                 (sender, address_type, reference, total, dcs, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&pdu.sender)
+            .bind(pdu.address_type)
+            .bind(i64::from(part.reference))
+            .bind(part.total)
+            .bind(pdu.dcs)
+            .bind(received_at.timestamp())
+            .execute(&mut *tx)
+            .await?
+            .last_insert_rowid()
+        };
+
+        sqlx::query(
+            "INSERT INTO inbound_sms_parts (assembly_id, sequence, service_center_timestamp, data)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(part.sequence)
+        .bind(pdu.timestamp.as_slice())
+        .bind(&pdu.data)
+        .execute(&mut *tx)
         .await?;
 
-        Ok(InboundMessage {
-            id: result.last_insert_rowid(),
-            from_number: from_number.to_string(),
-            body: body.to_string(),
-            received_at,
-        })
+        let parts: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT data FROM inbound_sms_parts WHERE assembly_id = ? ORDER BY sequence",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if parts.len() < usize::from(part.total) {
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        let body = pdu.alphabet.decode(&parts.concat());
+        let message = insert_inbound_message(&mut *tx, &pdu.sender, &body, received_at).await?;
+        sqlx::query("UPDATE inbound_sms_assemblies SET complete = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(message))
     }
 
     /// Fetches a single inbound message record by its ID.

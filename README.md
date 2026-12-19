@@ -22,12 +22,12 @@ port. The service is built entirely around that interface:
   serial device at 115200 baud and serializes every AT exchange, so at most one
   command is ever outstanding. This avoids the data races that plague modems
   shared by multiple callers.
-- **REST in, AT commands out.** Send requests are validated, segmented if
-  longer than one SMS, and transmitted with `AT+CMGF=1` (text mode) followed by
-  `AT+CMGS`. Delivery results (`+CMGS`, `+CMS/+CME ERROR`) update the message
-  record. Inbound messages arrive as `+CMTI` unsolicited result codes, which the
-  manager reads with `AT+CMGR` and deletes with `AT+CMGD` only after the message
-  is durably persisted.
+- **REST in, AT commands out.** Single-part SMS uses text mode. Longer SMS
+  uses PDU mode to send linked segments with `AT+CMGS` so the recipient can
+  reassemble them. The outbound limit is 10 segments, or up to 1,530 basic
+  GSM-7 characters. Inbound messages arrive as `+CMTI` notifications and are
+  read in PDU mode with `AT+CMGR`. The manager stores each part before deleting
+  it from the modem and adds one inbox entry once all parts arrive.
 - **Health from the modem.** `/health` and `/status` surface SIM state
   (`AT+CPIN?`), registration (`AT+CREG?`), signal (`AT+CSQ`), and operator
   (`AT+COPS?`) so you can monitor the link.

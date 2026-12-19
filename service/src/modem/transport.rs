@@ -1,6 +1,7 @@
 //! Serial transport: the byte-level read/write layer and the AT-command
 //! exchange loop that turns a written command into a collected [`AtExchange`].
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use crate::sms::{SmsEncoding, build_cmgs_body, build_cmgs_header};
 
 use super::protocol::{
     AtExchange, AtResult, LineClass, ModemMode, SMS_ABORT, classify_line, is_prompt,
+    parse_cmti_index,
 };
 
 /// How long to wait for the modem to acknowledge an ESC abort before giving up.
@@ -26,6 +28,14 @@ pub trait SerialTransport: Send {
         &mut self,
         timeout: Duration,
     ) -> impl Future<Output = io::Result<Option<String>>> + Send;
+
+    /// Records a storage notification received during a command.
+    fn note_sms_notification(&mut self, _index: u32) {}
+
+    /// Returns storage notifications that arrived during commands.
+    fn take_sms_notifications(&mut self) -> VecDeque<u32> {
+        VecDeque::new()
+    }
 
     /// Reads from the port until the SMS text-entry prompt (`>`) appears or the
     /// timeout elapses. Returns `Ok(true)` if the prompt was seen, `Ok(false)`
@@ -42,7 +52,11 @@ pub trait SerialTransport: Send {
             loop {
                 match self.read_line(timeout).await? {
                     Some(line) if is_prompt(&line) => return Ok(true),
-                    Some(_) => continue,
+                    Some(line) => {
+                        if let Some(index) = parse_cmti_index(&line) {
+                            self.note_sms_notification(index);
+                        }
+                    }
                     None => return Ok(false),
                 }
             }
@@ -54,6 +68,7 @@ pub trait SerialTransport: Send {
 pub struct SerialPortTransport {
     stream: SerialStream,
     pending: Vec<u8>,
+    sms_notifications: VecDeque<u32>,
 }
 
 impl SerialPortTransport {
@@ -62,11 +77,22 @@ impl SerialPortTransport {
         SerialPortTransport {
             stream,
             pending: Vec::new(),
+            sms_notifications: VecDeque::new(),
         }
     }
 }
 
 impl SerialTransport for SerialPortTransport {
+    fn note_sms_notification(&mut self, index: u32) {
+        if !self.sms_notifications.contains(&index) {
+            self.sms_notifications.push_back(index);
+        }
+    }
+
+    fn take_sms_notifications(&mut self) -> VecDeque<u32> {
+        std::mem::take(&mut self.sms_notifications)
+    }
+
     async fn write_bytes(&mut self, data: &[u8]) -> io::Result<()> {
         self.stream.write_all(data).await?;
         self.stream.flush().await
@@ -119,6 +145,16 @@ impl SerialTransport for SerialPortTransport {
                 let mut end = pos.saturating_add(1);
                 if self.pending.get(end) == Some(&b' ') {
                     end = end.saturating_add(1);
+                }
+                if let Some(prefix) = self.pending.get(..pos) {
+                    for index in String::from_utf8_lossy(prefix)
+                        .lines()
+                        .filter_map(parse_cmti_index)
+                    {
+                        if !self.sms_notifications.contains(&index) {
+                            self.sms_notifications.push_back(index);
+                        }
+                    }
                 }
                 self.pending.drain(..end);
                 return Ok(true);
@@ -206,6 +242,9 @@ pub(crate) async fn collect_until_terminator<T: SerialTransport>(
                     });
                 }
                 LineClass::NonTerminating => {
+                    if let Some(index) = parse_cmti_index(&line) {
+                        t.note_sms_notification(index);
+                    }
                     if !line.trim().is_empty() {
                         lines.push(line);
                     }
@@ -256,8 +295,25 @@ pub async fn send_sms_part<T: SerialTransport>(
     prompt_timeout: Duration,
     result_timeout: Duration,
 ) -> io::Result<AtExchange> {
-    // Phase 1: open text-entry with the CMGS header.
-    t.write_bytes(&build_cmgs_header(to, encoding)).await?;
+    submit_sms(
+        t,
+        &build_cmgs_header(to, encoding),
+        &build_cmgs_body(body, encoding),
+        prompt_timeout,
+        result_timeout,
+    )
+    .await
+}
+
+pub(crate) async fn submit_sms<T: SerialTransport>(
+    t: &mut T,
+    command: &[u8],
+    payload: &[u8],
+    prompt_timeout: Duration,
+    result_timeout: Duration,
+) -> io::Result<AtExchange> {
+    // Phase 1: open message entry with the CMGS header.
+    t.write_bytes(command).await?;
     let mut mode = ModemMode::AwaitingPrompt;
     tracing::debug!(?mode, "sms send: header written, awaiting '>' prompt");
 
@@ -276,7 +332,7 @@ pub async fn send_sms_part<T: SerialTransport>(
     tracing::debug!(?mode, "sms send: prompt received, writing body + Ctrl-Z");
 
     // Phase 3: body terminated by Ctrl-Z, then collect the terminal result.
-    t.write_bytes(&build_cmgs_body(body, encoding)).await?;
+    t.write_bytes(payload).await?;
     let exchange = collect_until_terminator(t, "AT+CMGS", result_timeout).await?;
 
     // Phase 4: guarantee we leave in command mode. A timeout means the modem is
