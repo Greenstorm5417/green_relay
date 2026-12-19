@@ -12,7 +12,10 @@ yanked = "deny"
 # vulnerability and no safe upgrade. It is a transitive dependency of
 # `utoipa-axum` (OpenAPI routing) that cannot be dropped, so the advisory is
 # explicitly acknowledged here. Revisit if utoipa-axum drops the `paste` dep.
-ignore = ["RUSTSEC-2024-0436"]
+ignore = [
+    "RUSTSEC-2024-0436",
+    { id = "RUSTSEC-2026-0543", reason = "Maintenance-only notice. SQLx and the public timestamp models still use Chrono. Remove when both migrate off Chrono." },
+]
 
 [licenses]
 version = 2
